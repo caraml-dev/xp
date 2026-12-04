@@ -3,6 +3,7 @@ package monitoring
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/confluentinc/confluent-kafka-go/kafka"
@@ -12,10 +13,11 @@ import (
 	_utils "github.com/caraml-dev/xp/common/utils"
 )
 
-// kafkaProducer contains GetMetadata and Produce methods for mocking in unit tests
+// kafkaProducer contains GetMetadata, Produce and Events methods for mocking in unit tests
 type kafkaProducer interface {
 	GetMetadata(*string, bool, int) (*kafka.Metadata, error)
 	Produce(*kafka.Message, chan kafka.Event) error
+	Events() chan kafka.Event
 }
 
 type KafkaLogPublisher struct {
@@ -24,13 +26,12 @@ type KafkaLogPublisher struct {
 }
 
 func (p *KafkaLogPublisher) Publish(logs []*AssignedTreatmentLog) error {
-	deliveryChan := make(chan kafka.Event, 1)
-	defer close(deliveryChan)
-
 	for _, l := range logs {
 		keyBytes, valueBytes, err := newProtobufKafkaLogEntry(l)
 		if err != nil {
-			return err
+			droppedLogsCounter.WithLabelValues(dropReasonProduceFailed).Inc()
+			log.Println("Failed to marshal assigned treatment log:", err)
+			continue
 		}
 
 		err = p.producer.Produce(&kafka.Message{
@@ -39,21 +40,34 @@ func (p *KafkaLogPublisher) Publish(logs []*AssignedTreatmentLog) error {
 				Partition: kafka.PartitionAny},
 			Value: valueBytes,
 			Key:   keyBytes,
-		}, deliveryChan)
+		}, nil)
 		if err != nil {
-			return err
-		}
-
-		// Get delivery response
-		event := <-deliveryChan
-		msg := event.(*kafka.Message)
-		if msg.TopicPartition.Error != nil {
-			err = fmt.Errorf("Delivery failed: %v\n", msg.TopicPartition.Error)
-			return err
+			if kafkaErr, ok := err.(kafka.Error); ok && kafkaErr.Code() == kafka.ErrQueueFull {
+				droppedLogsCounter.WithLabelValues(dropReasonProducerQueueFull).Inc()
+				continue
+			}
+			droppedLogsCounter.WithLabelValues(dropReasonProduceFailed).Inc()
+			log.Println("Failed to produce assigned treatment log:", err)
 		}
 	}
 
 	return nil
+}
+
+// handleDeliveryReports consumes the producer's delivery reports until the channel is closed,
+// counting messages that Kafka failed to deliver.
+func handleDeliveryReports(events chan kafka.Event) {
+	for e := range events {
+		switch ev := e.(type) {
+		case *kafka.Message:
+			if ev.TopicPartition.Error != nil {
+				droppedLogsCounter.WithLabelValues(dropReasonDeliveryFailed).Inc()
+				log.Println("Failed to deliver assigned treatment log:", ev.TopicPartition.Error)
+			}
+		case kafka.Error:
+			log.Println("Kafka producer error:", ev)
+		}
+	}
 }
 
 func NewKafkaLogPublisher(
@@ -74,6 +88,8 @@ func NewKafkaLogPublisher(
 	if err != nil {
 		return nil, fmt.Errorf("error Querying topic %s from Kafka broker(s): %s", kafkaTopic, err)
 	}
+	go handleDeliveryReports(producer.Events())
+
 	// Create Kafka Logger
 	return &KafkaLogPublisher{
 		topic:    kafkaTopic,

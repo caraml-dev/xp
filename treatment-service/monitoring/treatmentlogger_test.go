@@ -11,6 +11,7 @@ import (
 
 	"cloud.google.com/go/bigquery"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -29,6 +30,25 @@ func TestNoopAssignedTreatmentLogger(t *testing.T) {
 
 	assert.NoError(t, nil, err)
 	assert.Equal(t, expected, logger)
+}
+
+func TestAppendDropsWhenQueueFull(t *testing.T) {
+	queueFull := droppedLogsCounter.WithLabelValues(dropReasonQueueFull)
+	before := testutil.ToFloat64(queueFull)
+	// No worker is started, so nothing drains the queue.
+	logger := &AssignedTreatmentLogger{queue: make(chan *AssignedTreatmentLog, 1)}
+
+	assert.NoError(t, logger.Append(&AssignedTreatmentLog{}))
+
+	done := make(chan error, 1)
+	go func() { done <- logger.Append(&AssignedTreatmentLog{}) }()
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, ErrLogQueueFull)
+	case <-time.After(time.Second):
+		t.Fatal("Append blocked on a full queue")
+	}
+	assert.Equal(t, before+1, testutil.ToFloat64(queueFull))
 }
 
 func TestNewProtobufKafkaLogEntry(t *testing.T) {
